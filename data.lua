@@ -17,3 +17,18 @@ data:extend({
         consuming = "none"
     }
 })
+
+-- A shared badge preserves each tier's own silhouette and colour.
+for _, name in ipairs({"portal-underground-belt", "portal-fast-underground-belt",
+    "portal-express-underground-belt", "portal-turbo-underground-belt", "portal-pipe-to-ground"}) do
+    local kind = name == "portal-pipe-to-ground" and "pipe-to-ground" or "underground-belt"
+    for _, proto in ipairs({data.raw.item[name], data.raw[kind][name]}) do
+        local layers = table.deepcopy(proto.icons or {{icon = proto.icon, icon_size = proto.icon_size or 64}})
+        layers[#layers + 1] = {
+            icon = "__planet-portal__/graphics/icons/portal.png",
+            icon_size = 64, scale = 0.25, shift = {8, -8}
+        }
+        proto.icon = nil
+        proto.icons = layers
+    end
+end

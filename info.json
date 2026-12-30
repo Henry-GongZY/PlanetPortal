@@ -1,11 +1,11 @@
 {
   "name": "planet-portal",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "title": "Planet Portal",
   "author": "Henrygongzy",
   "factorio_version": "2.1",
   "dependencies": ["base",
                    "space-age"],
-  "description": "This mod provides a portal belt to transport infinite entities between any two points, even between planets.",
-  "localizations": ["en", "zh-CN", "jp", "ko"]
+  "description": "Pair belts or pipes to move items or balance fluids across locations and planets.",
+  "localizations": ["en", "zh-CN", "ja", "ko"]
 }

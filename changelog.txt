@@ -1,4 +1,15 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.1
+Date: 30. 12. 2026
+  Bugfixes:
+    - Prevent duplicate registration, self-pairing, overwriting links and cross-force pairing.
+    - Repair stale links on configuration changes and handle clones and scripted removal.
+    - Fix Japanese locale path, control labels and list-portals substitutions.
+  Optimizations:
+    - Visit each linked pair once every two ticks and skip blocked lane snapshots and balanced fluid writes.
+  Graphics:
+    - Add portal badges and cyan rings for linked endpoints.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.0
 Date: 26. 10. 2026
   Changes:

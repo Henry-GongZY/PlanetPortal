@@ -9,6 +9,8 @@
 -- 兼容已有存档（on_init 不会再触发），在各个入口处懒初始化。
 local function ensure_storage()
     storage.portal_belts = storage.portal_belts or {}
+    storage.by_unit = storage.by_unit or {}
+    storage.links = storage.links or {}
     storage.players = storage.players or {}
     storage.next_portal_id = storage.next_portal_id or 1
 end
@@ -29,54 +31,57 @@ local function get_partner_entity(portal)
     return nil
 end
 
--- 处理传送带移除的函数
-function handle_portal_belt_removed(entity)
-    if not entity or not is_portal_entity(entity) then return end
-    ensure_storage()
+local names = {
+    ["portal-underground-belt"] = true,
+    ["portal-fast-underground-belt"] = true,
+    ["portal-express-underground-belt"] = true,
+    ["portal-turbo-underground-belt"] = true,
+    ["portal-pipe-to-ground"] = true
+}
 
-    -- 查找并移除传送带
-    local portal_id_to_remove = nil
-    for id, portal in pairs(storage.portal_belts) do
-        if portal.entity == entity then
-            portal_id_to_remove = id
-            break
-        end
-    end
+function is_portal_entity(entity)
+    return entity and entity.valid and names[entity.name] == true
+end
 
-    if portal_id_to_remove then
-        -- 如果有配对，解除配对
-        local paired_id = storage.portal_belts[portal_id_to_remove].paired_with
-        if paired_id and storage.portal_belts[paired_id] then
-            storage.portal_belts[paired_id].paired_with = nil
-        end
+local function mark(portal)
+    local e = portal.entity
+    portal.ring = rendering.draw_circle{
+        target = e, surface = e.surface, forces = {e.force},
+        radius = 0.42, width = 3, filled = false,
+        color = {r = 0.12, g = 0.94, b = 1, a = 1}
+    }
+end
 
-        -- 移除传送带
-        storage.portal_belts[portal_id_to_remove] = nil
+local function clear_mark(portal)
+    if portal.ring and portal.ring.valid then portal.ring.destroy() end
+    portal.ring = nil
+end
+
+local function unlink(id)
+    local a = storage.portal_belts[id]
+    local other = a.paired_with
+    if not other then return end
+    storage.links[math.min(id, other)] = nil
+    clear_mark(a)
+    a.paired_with = nil
+    local b = storage.portal_belts[other]
+    if b and b.paired_with == id then
+        clear_mark(b)
+        b.paired_with = nil
     end
 end
 
--- 检查实体是否为本 mod 的空间传送实体（传送带或地下管道）
-function is_portal_entity(entity)
-    if not entity or not entity.valid then return false end
+local function forget(id)
+    local a = storage.portal_belts[id]
+    unlink(id)
+    storage.by_unit[a.unit] = nil
+    storage.portal_belts[id] = nil
+end
 
-    if entity.type == "pipe-to-ground" then
-        return entity.name == "portal-pipe-to-ground"
-    end
-
-    local portal_belt_types = {
-        "portal-underground-belt",
-        "portal-fast-underground-belt",
-        "portal-express-underground-belt",
-        "portal-turbo-underground-belt"
-    }
-
-    for _, belt_type in pairs(portal_belt_types) do
-        if entity.name == belt_type then
-            return true
-        end
-    end
-
-    return false
+local function handle_portal_belt_removed(entity)
+    if not is_portal_entity(entity) then return end
+    local id = storage.by_unit[entity.unit_number]
+    if id then forget(id) end
 end
 
 -- 实体类别："belt"（传送带，有输入/输出形态）或 "pipe"（地下管道，无形态之分）
@@ -91,33 +96,14 @@ end
 function can_pair_entities(a_entity, b_entity)
     local ka = portal_kind(a_entity)
     if not ka or ka ~= portal_kind(b_entity) then return false end
+    if a_entity.force ~= b_entity.force then return false end
     if ka == "belt" then
         return a_entity.belt_to_ground_type ~= b_entity.belt_to_ground_type
     end
     return true
 end
 
--- 处理实体移除
-function handle_entity_removed(entity)
-    if not entity or not entity.valid then return end
-    ensure_storage()
 
-    if is_portal_entity(entity) then
-        -- 查找对应的传送带ID
-        for id, portal in pairs(storage.portal_belts) do
-            if portal.entity == entity then
-                -- 如果有配对，解除配对
-                if portal.paired_with and storage.portal_belts[portal.paired_with] then
-                    storage.portal_belts[portal.paired_with].paired_with = nil
-                end
-
-                -- 直接移除传送带记录
-                storage.portal_belts[id] = nil
-                break
-            end
-        end
-    end
-end
 
 -- 显示当前传送带的状态
 -- 两态窗口：未配对 → 显示可选搭档列表；已配对 → 锁定态，仅显示预览与解锁按钮
@@ -175,6 +161,7 @@ function show_pairing_gui(player_index, portal_id)
         unlock_flow.add({
             type = "button",
             name = "portal_unlock_button",
+            tags = {partner_id = portal.paired_with},
             caption = {"gui.portal-unlock"}
         })
     else
@@ -194,7 +181,7 @@ function show_pairing_gui(player_index, portal_id)
         for id, p in pairs(storage.portal_belts) do
             local e = p.entity
             if id ~= portal_id and e and e.valid
-               and not p.paired_with
+               and e.force == my_entity.force and not p.paired_with
                and portal_kind(e) == my_kind then
                 candidates[#candidates + 1] = {id = id, entity = e}
             end
@@ -264,9 +251,12 @@ end
 -- 配对两个传送带
 function pair_portal_belts(portal_id1, portal_id2)
     ensure_storage()
-    if not storage.portal_belts[portal_id1] or not storage.portal_belts[portal_id2] then
-        return false
-    end
+    local a, b = storage.portal_belts[portal_id1], storage.portal_belts[portal_id2]
+    if not a or not b or a == b or a.paired_with or b.paired_with
+       or not can_pair_entities(a.entity, b.entity) then return false end
+    storage.links[math.min(portal_id1, portal_id2)] = math.max(portal_id1, portal_id2)
+    mark(a)
+    mark(b)
 
     storage.portal_belts[portal_id1].paired_with = portal_id2
     storage.portal_belts[portal_id2].paired_with = portal_id1
@@ -277,11 +267,15 @@ end
 -- 注册传送带
 function register_portal_belt(entity, player_index)
     ensure_storage()
+    local unit = entity.unit_number
+    if storage.by_unit[unit] then return storage.by_unit[unit] end
     local portal_id = storage.next_portal_id
     storage.next_portal_id = storage.next_portal_id + 1
 
     -- 进出口方向不在此保存：以实体实时的 belt_to_ground_type 为准（按 R 翻转）
+    storage.by_unit[unit] = portal_id
     storage.portal_belts[portal_id] = {
+        unit = unit,
         entity = entity,
         surface = entity.surface.name,
         position = {x = entity.position.x, y = entity.position.y},
@@ -297,44 +291,21 @@ function transfer_items(source_belt, target_belt)
     -- 地下传送带有两条传送线（左右各一），逐线配对传送
     for i = 1, 2 do
         local source_line = source_belt.get_transport_line(i)
-        local target_line = target_belt.get_transport_line(i)
-
-        if source_line and target_line and source_line.valid and target_line.valid
-           and source_line.get_item_count() > 0 then
-
-            -- 2.0 的 get_detailed_contents() 返回数组，每项的物品字段是 stack（LuaItemStack）
-            local contents = source_line.get_detailed_contents()
-
-            -- 先快照物品信息，避免边传送边遍历导致引用失效
-            local specs = {}
-            for _, detail in pairs(contents) do
-                local stack = detail.stack
-                if stack and stack.valid and stack.name and stack.count > 0 then
-                    specs[#specs + 1] = {
-                        name = stack.name,
-                        quality = stack.quality and stack.quality.name or "normal",
-                        count = stack.count
-                    }
-                end
-            end
-
-            -- 逐个把物品从源线搬到目标线后端，目标装不下就停
-            for _, spec in pairs(specs) do
-                local item = {name = spec.name, quality = spec.quality, count = 1}
-                for _ = 1, spec.count do
-                    if not target_line.can_insert_at_back() then break end
-                    if target_line.insert_at_back(item) then
-                        source_line.remove_item(item)
-                    else
-                        break
-                    end
+        if source_line and source_line.valid and source_line.get_item_count() > 0 then
+            local target = target_belt.get_transport_line(i)
+            if target and target.valid and target.can_insert_at_back() then
+                -- Snapshot only the first item. A successful insertion occupies the back.
+                local first = source_line.get_detailed_contents()[1]
+                local stack = first and first.stack
+                if stack and stack.valid and stack.count > 0 then
+                    local item = {name = stack.name, count = 1, quality = stack.quality and stack.quality.name or "normal"}
+                    if target.insert_at_back(item) then source_line.remove_item(item) end
                 end
             end
         end
     end
 end
 
--- 空间地下管道：双向均衡两条管道内的流体（流量按体积加权平均温度）
 function transfer_fluids(pipe_a, pipe_b)
     local fa = pipe_a.get_fluid(1)
     local fb = pipe_b.get_fluid(1)
@@ -345,6 +316,7 @@ function transfer_fluids(pipe_a, pipe_b)
     local fluid = fa or fb
     local amount_a = fa and fa.amount or 0
     local amount_b = fb and fb.amount or 0
+    if fa and fb and amount_a == amount_b and fa.temperature == fb.temperature then return end
     local total = amount_a + amount_b
     if total <= 0 then return end
 
@@ -365,9 +337,41 @@ end)
 -- 存档迁移兜底：版本或 mod 配置变化时确保 storage 已初始化
 script.on_configuration_changed(function()
     ensure_storage()
+    storage.by_unit, storage.links = {}, {}
+    local portals = storage.portal_belts
+    for id, a in pairs(portals) do
+        clear_mark(a)
+        local e = a.entity
+        if not is_portal_entity(e) or storage.by_unit[e.unit_number] then
+            portals[id] = nil
+        else
+            a.unit = e.unit_number
+            storage.by_unit[a.unit] = id
+            storage.next_portal_id = math.max(storage.next_portal_id, id + 1)
+        end
+    end
+    for id, a in pairs(portals) do
+        local other = a.paired_with
+        local b = portals[other]
+        if not b or id == other or b.paired_with ~= id
+           or a.entity.force ~= b.entity.force or portal_kind(a.entity) ~= portal_kind(b.entity) then
+            a.paired_with = nil
+        elseif id < other then
+            storage.links[id] = other
+            mark(a)
+            mark(b)
+        end
+    end
 end)
 
--- 检测传送带放置（注意：2.0 起事件字段更名为 entity，旧版的 created_entity 已不存在）
+script.on_event(defines.events.script_raised_destroy, function(event)
+    handle_portal_belt_removed(event.entity)
+end)
+
+script.on_event(defines.events.on_entity_cloned, function(event)
+    if is_portal_entity(event.destination) then register_portal_belt(event.destination) end
+end)
+
 script.on_event(defines.events.on_built_entity, function(event)
     local entity = event.entity
     if entity and entity.valid and is_portal_entity(entity) then
@@ -415,54 +419,31 @@ end)
 
 -- 选中/悬停到空间传送实体时兜底注册：即使建造事件因任何原因漏登记，
 -- 玩家视线扫过带子/管道的瞬间它也会进入候选列表
-script.on_event(defines.events.on_selected_entity_changed, function(event)
-    local player = game.players[event.player_index]
-    local selected = player.selected
-
-    if selected and selected.valid and is_portal_entity(selected) then
-        ensure_storage()
-        for _, portal in pairs(storage.portal_belts) do
-            if portal.entity == selected then return end
-        end
-        register_portal_belt(selected, event.player_index)
-    end
-end)
-
--- 在玩家点击传送带时显示配对界面
 script.on_event("portal-configure", function(event)
-    ensure_storage()
     local player = game.players[event.player_index]
-    local selected = player.selected
-
-    -- 如果选中了传送带，显示配对界面
-    if selected and selected.valid and is_portal_entity(selected) then
-        -- 查找传送带ID
-        local portal_id = nil
-        for id, portal in pairs(storage.portal_belts) do
-            if portal.entity == selected then
-                portal_id = id
-                break
-            end
-        end
-
-        -- 如果找到ID，显示配对界面
-        if portal_id then
-            show_pairing_gui(event.player_index, portal_id)
-        else
-            -- 如果没找到ID，可能是新放置的，需要注册
-            portal_id = register_portal_belt(selected, event.player_index)
-            show_pairing_gui(event.player_index, portal_id)
-        end
+    local e = player.selected
+    if is_portal_entity(e) and e.force == player.force then
+        show_pairing_gui(event.player_index, register_portal_belt(e))
     end
 end)
 
--- 处理GUI点击事件
 script.on_event(defines.events.on_gui_click, function(event)
     ensure_storage()
     local player = game.players[event.player_index]
     local element = event.element
 
     if not element or not element.valid then return end
+    local frame = player.gui.center.portal_pairing_frame
+    if not frame then return end
+    local node = element
+    while node and node ~= frame do node = node.parent end
+    if not node then return end
+    local state = storage.players[event.player_index]
+    local current = state and storage.portal_belts[state.configuring_portal_id]
+    if not current or not current.entity.valid or current.entity.force ~= player.force then
+        frame.destroy()
+        return
+    end
 
     -- 在列表中选择搭档：二次校验通过后立即配对，窗口刷新为锁定态
     if element.name == "portal_select_button" and element.tags and element.tags.portal_id then
@@ -497,12 +478,13 @@ script.on_event(defines.events.on_gui_click, function(event)
         local my_entity = portal and portal.entity
         local partner_entity = get_partner_entity(portal)
 
+        if portal and element.tags.partner_id ~= portal.paired_with then
+            show_pairing_gui(event.player_index, portal_id)
+            return
+        end
         if my_entity and my_entity.valid and partner_entity then
-            local partner_portal = storage.portal_belts[portal.paired_with]
-            portal.paired_with = nil
-            if partner_portal then
-                partner_portal.paired_with = nil
-            end
+            unlink(portal_id)
+
             player.print({"gui.portal-unpaired", gps_link(my_entity), gps_link(partner_entity)})
             show_pairing_gui(event.player_index, portal_id)
         end
@@ -530,39 +512,25 @@ script.on_event(defines.events.on_gui_click, function(event)
 end)
 
 -- 执行传送检查
-script.on_event(defines.events.on_tick, function(event)
-    -- 每2个tick执行一次传送检查
-    if event.tick % 2 ~= 0 then return end
-
-    ensure_storage()
-
-    -- 遍历所有空间传送实体，按类别分发
-    for id, portal in pairs(storage.portal_belts) do
-        local source = portal.entity
-        if source and source.valid and portal.paired_with then
-            local target_portal = storage.portal_belts[portal.paired_with]
-            local target = target_portal and target_portal.entity
-
-            if target and target.valid then
-                if portal_kind(source) == "pipe" then
-                    -- 管道无方向，双向均衡；每对只处理一次
-                    if id < portal.paired_with then
-                        transfer_fluids(source, target)
-                    end
-                else
-                    -- 传送带只从输入端传送到输出端；形态实时取自实体（按 R 翻转即时生效）
-                    if source.type == target.type
-                       and source.belt_to_ground_type == "input"
-                       and target.belt_to_ground_type == "output" then
-                        transfer_items(source, target)
-                    end
-                end
-            end
+script.on_nth_tick(2, function()
+    local portals = storage.portal_belts
+    for id, other in pairs(storage.links) do
+        local a, b = portals[id].entity, portals[other].entity
+        if not a.valid then
+            forget(id)
+        elseif not b.valid then
+            forget(other)
+        elseif a.force ~= b.force then
+            unlink(id)
+        elseif a.type == "pipe-to-ground" then
+            transfer_fluids(a, b)
+        elseif a.belt_to_ground_type ~= b.belt_to_ground_type then
+            if a.belt_to_ground_type == "input" then transfer_items(a, b)
+            else transfer_items(b, a) end
         end
     end
 end)
 
--- 供其他 mod 或自动化测试调用的远程接口
 remote.add_interface("planet-portal", {
     register = function(entity)
         if not is_portal_entity(entity) then return nil end
@@ -584,7 +552,7 @@ remote.add_interface("planet-portal", {
                 end
             end
             result[id] = {
-                name = portal.name,
+                name = portal.name or portal.type,
                 direction = direction, -- "input"/"output"/"pipe"，实体失效时为 nil
                 type = portal.type,
                 paired_with = portal.paired_with,
